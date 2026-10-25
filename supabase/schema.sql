@@ -29,10 +29,15 @@ CREATE TABLE IF NOT EXISTS tables (
   capacity INTEGER NOT NULL DEFAULT 4,
   description TEXT,
   features JSONB DEFAULT '[]'::jsonb,
+  hourly_rate NUMERIC(12, 2) DEFAULT 150000,
   is_active BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL,
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
+
+-- Migration for existing database instances:
+ALTER TABLE public.tables ADD COLUMN IF NOT EXISTS hourly_rate NUMERIC(12, 2) DEFAULT 150000;
+UPDATE public.tables SET hourly_rate = 250000 WHERE id = 'tbl-05' AND (hourly_rate IS NULL OR hourly_rate = 150000);
 
 -- 3. PLAY SESSIONS TABLE (1-Hour Interval Slots)
 CREATE TABLE IF NOT EXISTS sessions (

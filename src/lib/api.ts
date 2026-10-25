@@ -60,6 +60,7 @@ export const DEFAULT_TABLES: MahjongTable[] = [
     description: 'Meja Otomatis Elektrik, Kursi Ergonomis Premium, Soundproofing Luas',
     is_active: true,
     features: ['Automatic Shuffler', 'Premium Audio', '4 Pax'],
+    hourly_rate: 150000,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z'
   },
@@ -70,6 +71,7 @@ export const DEFAULT_TABLES: MahjongTable[] = [
     description: 'Meja Otomatis Elektrik, Deluxe Lounge Seating, Pencahayaan Ambient Emas',
     is_active: true,
     features: ['Automatic Shuffler', 'Deluxe Lounge', '4 Pax'],
+    hourly_rate: 150000,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z'
   },
@@ -80,6 +82,7 @@ export const DEFAULT_TABLES: MahjongTable[] = [
     description: 'VIP Private Corner, Meja Otomatis Elektrik, Mini Bar Access',
     is_active: true,
     features: ['VIP Private Corner', 'Mini Bar Access', '4 Pax'],
+    hourly_rate: 150000,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z'
   },
@@ -90,6 +93,7 @@ export const DEFAULT_TABLES: MahjongTable[] = [
     description: 'Grand Suite Table, Meja Otomatis Luxury Sofa, Kapasitas hingga 6 orang',
     is_active: true,
     features: ['Grand Suite Table', 'Luxury Sofa', '4-6 Pax'],
+    hourly_rate: 150000,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z'
   },
@@ -100,10 +104,30 @@ export const DEFAULT_TABLES: MahjongTable[] = [
     description: 'Meja Otomatis Elektrik, High Rollers Ambient, Privasi Eksklusif',
     is_active: true,
     features: ['Automatic Shuffler', 'High Rollers Vibe', '4 Pax'],
+    hourly_rate: 250000,
     created_at: '2026-01-01T00:00:00.000Z',
     updated_at: '2026-01-01T00:00:00.000Z'
   }
 ];
+
+export function extractTableRate(table: Partial<MahjongTable> | null | undefined): number {
+  if (!table) return 150000;
+  if (typeof table.hourly_rate === 'number' && table.hourly_rate > 0) {
+    return table.hourly_rate;
+  }
+  if (Array.isArray(table.features)) {
+    for (const f of table.features) {
+      if (typeof f === 'string') {
+        const m = f.match(/^(?:rate|price):(\d+)/i);
+        if (m) {
+          const val = parseInt(m[1], 10);
+          if (val > 0) return val;
+        }
+      }
+    }
+  }
+  return table.id === 'tbl-05' ? 250000 : 150000;
+}
 
 export function formatIndoDate(dateStr: string): string {
   if (!dateStr) return '';
@@ -528,6 +552,7 @@ export const api = {
           description: t.description || '',
           is_active: t.is_active ?? true,
           features: Array.isArray(t.features) ? t.features : [],
+          hourly_rate: extractTableRate(t),
           created_at: t.created_at,
           updated_at: t.updated_at
         }));
@@ -779,10 +804,12 @@ export const api = {
       throw new Error('Maaf, salah satu slot jam yang dipilih baru saja dipesan oleh customer lain. Silakan pilih slot jam atau meja lainnya.');
     }
 
-    // 3. Resolve table name
+    // 3. Resolve table name and rate
     const tables = await this.getTables();
     const table = tables.find(t => t.id === payload.table_id);
     const tableName = table ? table.name : (payload.table_id.toUpperCase());
+    const tableRate = extractTableRate(table);
+    const calculatedNominal = durationHours * tableRate;
 
     // 4. Generate unique Booking ID
     const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
@@ -819,6 +846,7 @@ export const api = {
       table_name: tableName,
       guest_count: Number(payload.guest_count) || 4,
       notes: (payload.notes || '').trim(),
+      nominal: calculatedNominal,
       status: 'PENDING' as ReservationStatus
     };
 
@@ -1099,10 +1127,19 @@ export const api = {
       throw new Error('Konflik Jadwal: Meja ini sudah terisi oleh reservasi lain pada slot waktu yang dipilih.');
     }
 
-    // 3. Resolve table name
+    // 3. Resolve table name and rate
     const tables = await this.getTables();
     const table = tables.find(t => t.id === payload.table_id);
     const tableName = table ? table.name : payload.table_id;
+    const tableRate = extractTableRate(table);
+    const durationHours = payload.duration_hours || selectedSlots.length || 1;
+    const calculatedNominal = durationHours * tableRate;
+
+    // Disallow COMPLETED status for new manual bookings (only CONFIRMED or CANCELLED / PENDING)
+    let initialStatus: ReservationStatus = 'CONFIRMED';
+    if (payload.status === 'PENDING' || payload.status === 'CANCELLED') {
+      initialStatus = payload.status;
+    }
 
     // 4. Generate booking code
     const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
@@ -1134,12 +1171,13 @@ export const api = {
       start_time: payload.start_time || payload.reservation_time,
       end_time: payload.end_time || null,
       selected_slots: selectedSlots,
-      duration_hours: payload.duration_hours || selectedSlots.length || 1,
+      duration_hours: durationHours,
       table_id: payload.table_id,
       table_name: tableName,
       guest_count: payload.guest_count,
       notes: payload.notes || '',
-      status: payload.status || 'CONFIRMED'
+      nominal: calculatedNominal,
+      status: initialStatus
     };
 
     const { data: inserted, error } = await supabase
@@ -1163,6 +1201,10 @@ export const api = {
   },
 
   async updateReservationStatus(id: string, status: ReservationStatus): Promise<{ success: boolean; reservation: Reservation }> {
+    if ((status as string) === 'COMPLETED') {
+      throw new Error('Status COMPLETED telah dinonaktifkan. Pilihan status reservasi yang diizinkan hanya CONFIRMED dan CANCELLED.');
+    }
+
     // 1. Fetch current reservation details
     const { data: currentRes, error: fetchErr } = await supabase
       .from('reservations')
@@ -1232,6 +1274,12 @@ export const api = {
 
   async createTable(payload: Partial<MahjongTable>): Promise<{ success: boolean; table: MahjongTable }> {
     const newId = `tbl-${Date.now().toString().slice(-4)}`;
+    const rate = payload.hourly_rate || 150000;
+    const features = Array.isArray(payload.features) ? [...payload.features] : [];
+    if (!features.some(f => /^rate:/i.test(f))) {
+      features.push(`rate:${rate}`);
+    }
+
     const { data, error } = await supabase
       .from('tables')
       .insert({
@@ -1240,12 +1288,20 @@ export const api = {
         capacity: payload.capacity || 4,
         description: payload.description || '',
         is_active: payload.is_active ?? true,
-        features: payload.features || []
+        features: features
       })
       .select()
       .single();
 
-    if (!error && data) return { success: true, table: data };
+    if (!error && data) {
+      return {
+        success: true,
+        table: {
+          ...data,
+          hourly_rate: rate
+        }
+      };
+    }
     return {
       success: true,
       table: {
@@ -1254,7 +1310,8 @@ export const api = {
         capacity: payload.capacity || 4,
         description: payload.description || '',
         is_active: payload.is_active ?? true,
-        features: payload.features || [],
+        features: features,
+        hourly_rate: rate,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       }
@@ -1262,21 +1319,75 @@ export const api = {
   },
 
   async updateTable(id: string, payload: Partial<MahjongTable>): Promise<{ success: boolean; table: MahjongTable }> {
-    const { data, error } = await supabase
-      .from('tables')
-      .update({
-        name: payload.name,
-        capacity: payload.capacity,
-        description: payload.description,
-        is_active: payload.is_active,
-        features: payload.features,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', id)
-      .select()
-      .single();
+    // 1. Fetch current table to preserve/augment features
+    const { data: existingTable } = await supabase.from('tables').select('*').eq('id', id).maybeSingle();
+    
+    let currentFeatures: string[] = Array.isArray(payload.features) 
+      ? [...payload.features] 
+      : (existingTable && Array.isArray(existingTable.features) ? [...existingTable.features] : []);
 
-    if (!error && data) return { success: true, table: data };
+    let targetRate = payload.hourly_rate;
+    if (targetRate && targetRate > 0) {
+      currentFeatures = currentFeatures.filter(f => !/^rate:/i.test(f));
+      currentFeatures.push(`rate:${targetRate}`);
+    } else {
+      targetRate = extractTableRate(existingTable);
+    }
+
+    const updatePayload: any = {
+      updated_at: new Date().toISOString()
+    };
+    if (payload.name !== undefined) updatePayload.name = payload.name;
+    if (payload.capacity !== undefined) updatePayload.capacity = payload.capacity;
+    if (payload.description !== undefined) updatePayload.description = payload.description;
+    if (payload.is_active !== undefined) updatePayload.is_active = payload.is_active;
+    updatePayload.features = currentFeatures;
+
+    let updatedData: any = null;
+    let updateError: any = null;
+
+    if (targetRate && targetRate > 0) {
+      const attempt = await supabase
+        .from('tables')
+        .update({ ...updatePayload, hourly_rate: targetRate })
+        .eq('id', id)
+        .select()
+        .single();
+      
+      if (!attempt.error && attempt.data) {
+        updatedData = attempt.data;
+      } else {
+        // Fallback without hourly_rate column (relying on features JSONB)
+        const fb = await supabase
+          .from('tables')
+          .update(updatePayload)
+          .eq('id', id)
+          .select()
+          .single();
+        updatedData = fb.data;
+        updateError = fb.error;
+      }
+    } else {
+      const res = await supabase
+        .from('tables')
+        .update(updatePayload)
+        .eq('id', id)
+        .select()
+        .single();
+      updatedData = res.data;
+      updateError = res.error;
+    }
+
+    if (!updateError && updatedData) {
+      return {
+        success: true,
+        table: {
+          ...updatedData,
+          hourly_rate: targetRate
+        }
+      };
+    }
+
     return {
       success: true,
       table: {
@@ -1285,7 +1396,8 @@ export const api = {
         capacity: payload.capacity || 4,
         description: payload.description || '',
         is_active: payload.is_active ?? true,
-        features: payload.features || [],
+        features: currentFeatures,
+        hourly_rate: targetRate,
         updated_at: new Date().toISOString()
       }
     };

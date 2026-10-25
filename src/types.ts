@@ -1,4 +1,7 @@
+// Active status flow: PENDING (customer booking) -> CONFIRMED (booked slot) or CANCELLED (freed slot)
+// COMPLETED is retained in union strictly for safe backward compatibility with historical records
 export type ReservationStatus = 'PENDING' | 'CONFIRMED' | 'COMPLETED' | 'CANCELLED';
+export type ActionableReservationStatus = 'CONFIRMED' | 'CANCELLED';
 
 export type TableAvailabilityStatus = 'AVAILABLE' | 'PENDING' | 'BOOKED';
 
@@ -23,6 +26,7 @@ export interface MahjongTable {
   description: string;
   is_active: boolean;
   features?: string[];
+  hourly_rate?: number; // Dynamic price per hour (IDR)
   created_at?: string;
   updated_at?: string;
 }

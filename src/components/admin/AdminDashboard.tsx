@@ -103,8 +103,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* 5 Statistics Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
+      {/* 4 Statistics Metric Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         
         {/* Today's Bookings */}
         <div 
@@ -151,25 +151,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="text-[11px] text-emerald-400/80 mt-1">Meja BOOKED resmi</div>
         </div>
 
-        {/* Completed */}
-        <div 
-          onClick={() => onViewReservations('COMPLETED')}
-          className="bg-[#111724] border border-slate-800 hover:border-slate-700 rounded-2xl p-5 shadow-lg cursor-pointer transition-all hover:scale-[1.02]"
-        >
-          <div className="flex items-center justify-between text-slate-400 text-xs font-semibold mb-2">
-            <span>Completed</span>
-            <Check className="w-4 h-4 text-slate-400" />
-          </div>
-          <div className="font-mono text-3xl font-extrabold text-slate-200">
-            {stats.completed_count}
-          </div>
-          <div className="text-[11px] text-slate-500 mt-1">Selesai bermain</div>
-        </div>
-
         {/* Cancelled */}
         <div 
           onClick={() => onViewReservations('CANCELLED')}
-          className="bg-[#111724] border border-slate-800 hover:border-rose-500/30 rounded-2xl p-5 shadow-lg cursor-pointer transition-all hover:scale-[1.02] col-span-2 sm:col-span-1"
+          className="bg-[#111724] border border-slate-800 hover:border-rose-500/30 rounded-2xl p-5 shadow-lg cursor-pointer transition-all hover:scale-[1.02]"
         >
           <div className="flex items-center justify-between text-rose-400 text-xs font-semibold mb-2">
             <span>Cancelled</span>

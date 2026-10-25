@@ -60,6 +60,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
   const isSuperAdmin = user.role === 'SUPER_ADMIN';
   const canManageSessions = user.role === 'SUPER_ADMIN' || user.role === 'OWNER';
+  const canManageTablesAndPrices = user.role === 'SUPER_ADMIN' || user.role === 'OWNER';
 
   const navigateToReservations = (status?: string) => {
     if (status) setResStatusFilter(status);
@@ -76,8 +77,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     ] : []),
     { id: 'reports' as AdminTab, label: '📊 REPORT', icon: BarChart3 },
     { id: 'customers' as AdminTab, label: '👥 DATABASE CUSTOMER', icon: Users },
+    ...(canManageTablesAndPrices ? [
+      { id: 'tables' as AdminTab, label: 'Kelola Meja & Tarif', icon: TableProperties }
+    ] : []),
     ...(isSuperAdmin ? [
-      { id: 'tables' as AdminTab, label: 'Kelola Meja', icon: TableProperties },
       { id: 'users' as AdminTab, label: 'Kelola Akun Staff', icon: Shield },
       { id: 'settings' as AdminTab, label: 'Pengaturan Bisnis', icon: Settings }
     ] : []),
@@ -285,7 +288,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
             />
           )}
 
-          {activeTab === 'tables' && isSuperAdmin && (
+          {activeTab === 'tables' && canManageTablesAndPrices && (
             <AdminTables
               user={user}
               onSuccessToast={onSuccessToast}

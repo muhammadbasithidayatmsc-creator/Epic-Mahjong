@@ -342,7 +342,6 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
             <option value="ALL">Semua Status</option>
             <option value="PENDING">PENDING (Menunggu)</option>
             <option value="CONFIRMED">CONFIRMED (Terkonfirmasi)</option>
-            <option value="COMPLETED">COMPLETED (Selesai)</option>
             <option value="CANCELLED">CANCELLED (Dibatalkan)</option>
           </select>
         </div>
@@ -566,12 +565,12 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
               {/* Status Action Buttons */}
               <div className="space-y-2 pt-2">
                 <div className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Ubah Status Reservasi:</div>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-2 gap-2">
                   {selectedRes.status === 'PENDING' && (
                     <button
                       type="button"
                       onClick={() => setConfirmTarget(selectedRes)}
-                      className="col-span-3 py-2.5 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow"
+                      className="col-span-2 py-2.5 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 shadow cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
                       <span>[CONFIRM BOOKING]</span>
@@ -581,23 +580,15 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
                   <button
                     type="button"
                     onClick={() => setStatusChangeTarget({ res: selectedRes, newStatus: 'CONFIRMED' })}
-                    className="py-2 px-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 text-xs font-semibold"
+                    className="py-2 px-2.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 text-xs font-semibold cursor-pointer"
                   >
                     Set CONFIRMED
-                  </button>
-                  
-                  <button
-                    type="button"
-                    onClick={() => setStatusChangeTarget({ res: selectedRes, newStatus: 'COMPLETED' })}
-                    className="py-2 px-2.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold"
-                  >
-                    Set COMPLETED
                   </button>
 
                   <button
                     type="button"
                     onClick={() => setStatusChangeTarget({ res: selectedRes, newStatus: 'CANCELLED' })}
-                    className="py-2 px-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-xs font-semibold"
+                    className="py-2 px-2.5 rounded-lg border border-rose-500/40 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 text-xs font-semibold cursor-pointer"
                   >
                     Set CANCELLED
                   </button>

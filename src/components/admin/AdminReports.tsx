@@ -202,13 +202,23 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
     // Table usage tracking
     const tableUsageMap: { [key: string]: number } = {};
 
+    const getResNominal = (r: Reservation) => {
+      if (r.nominal && r.nominal > 0) return r.nominal;
+      if (r.status === 'CONFIRMED' || r.status === 'COMPLETED') {
+        const tableRate = tables.find(t => t.id === r.table_id)?.hourly_rate || (r.table_id === 'tbl-05' ? 250000 : 150000);
+        const duration = r.duration_hours || (r.selected_slots?.length || 1);
+        return tableRate * duration;
+      }
+      return 0;
+    };
+
     filteredReservations.forEach(r => {
       if (r.status === 'CONFIRMED') confirmedCount++;
       else if (r.status === 'PENDING') pendingCount++;
       else if (r.status === 'CANCELLED') cancelledCount++;
       else if (r.status === 'COMPLETED') completedCount++;
 
-      const nominal = r.nominal || (r.status === 'CONFIRMED' || r.status === 'COMPLETED' ? (r.table_id === 'tbl-05' ? 250000 : 150000) : 0);
+      const nominal = getResNominal(r);
       if (r.status === 'CONFIRMED' || r.status === 'COMPLETED') {
         totalRevenue += nominal;
       }
@@ -233,7 +243,7 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
       totalRevenue,
       tableStats
     };
-  }, [filteredReservations]);
+  }, [filteredReservations, tables]);
 
   // Top Table for Monthly
   const topTable = stats.tableStats.length > 0 ? stats.tableStats[0] : null;
@@ -241,11 +251,21 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
   // Daily Trend breakdown for Monthly or Weekly
   const dailyBreakdown = useMemo(() => {
     const map = new Map<string, { total: number; confirmedOrDone: number; revenue: number }>();
+    const getResNominal = (r: Reservation) => {
+      if (r.nominal && r.nominal > 0) return r.nominal;
+      if (r.status === 'CONFIRMED' || r.status === 'COMPLETED') {
+        const tableRate = tables.find(t => t.id === r.table_id)?.hourly_rate || (r.table_id === 'tbl-05' ? 250000 : 150000);
+        const duration = r.duration_hours || (r.selected_slots?.length || 1);
+        return tableRate * duration;
+      }
+      return 0;
+    };
+
     filteredReservations.forEach(r => {
       const d = r.reservation_date;
       const cur = map.get(d) || { total: 0, confirmedOrDone: 0, revenue: 0 };
       cur.total += 1;
-      const nominal = r.nominal || (r.status === 'CONFIRMED' || r.status === 'COMPLETED' ? (r.table_id === 'tbl-05' ? 250000 : 150000) : 0);
+      const nominal = getResNominal(r);
       if (r.status === 'CONFIRMED' || r.status === 'COMPLETED') {
         cur.confirmedOrDone += 1;
         cur.revenue += nominal;
@@ -254,7 +274,7 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
     });
 
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [filteredReservations]);
+  }, [filteredReservations, tables]);
 
   // Export handlers
   const handleDownloadPDF = () => {
@@ -717,7 +737,6 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
             >
               <option value="ALL" className="bg-slate-900">Semua Status</option>
               <option value="CONFIRMED" className="bg-slate-900">CONFIRMED</option>
-              <option value="COMPLETED" className="bg-slate-900">COMPLETED</option>
               <option value="PENDING" className="bg-slate-900">PENDING</option>
               <option value="CANCELLED" className="bg-slate-900">CANCELLED</option>
             </select>
@@ -793,7 +812,9 @@ export const AdminReports: React.FC<AdminReportsProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredReservations.map((r, idx) => {
-                    const nominal = r.nominal || (r.status === 'CONFIRMED' || r.status === 'COMPLETED' ? (r.table_id === 'tbl-05' ? 250000 : 150000) : 0);
+                    const tableRate = tables.find(t => t.id === r.table_id)?.hourly_rate || (r.table_id === 'tbl-05' ? 250000 : 150000);
+                    const duration = r.duration_hours || (r.selected_slots?.length || 1);
+                    const nominal = r.nominal || ((r.status === 'CONFIRMED' || r.status === 'COMPLETED') ? (tableRate * duration) : 0);
                     return (
                       <tr key={r.id} className="hover:bg-slate-800/40 transition-colors">
                         <td className="py-3.5 px-4 text-center text-slate-500 font-mono">

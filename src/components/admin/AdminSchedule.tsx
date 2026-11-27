@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Calendar, RefreshCw, Clock, Info } from 'lucide-react';
 import { api } from '../../lib/api';
 import { ScheduleSlot } from '../../types';
@@ -11,6 +11,7 @@ export const AdminSchedule: React.FC<AdminScheduleProps> = ({ onErrorToast }) =>
   const [date, setDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [schedule, setSchedule] = useState<ScheduleSlot[]>([]);
   const [loading, setLoading] = useState(false);
+  const loadScheduleRef = useRef<() => Promise<void>>(async () => {});
 
   const loadSchedule = async () => {
     setLoading(true);
@@ -24,6 +25,8 @@ export const AdminSchedule: React.FC<AdminScheduleProps> = ({ onErrorToast }) =>
     }
   };
 
+  loadScheduleRef.current = loadSchedule;
+
   useEffect(() => {
     loadSchedule();
   }, [date]);
@@ -31,12 +34,12 @@ export const AdminSchedule: React.FC<AdminScheduleProps> = ({ onErrorToast }) =>
   // Supabase Realtime synchronization across devices
   useEffect(() => {
     const unsubscribe = api.subscribeToReservations(() => {
-      loadSchedule();
+      loadScheduleRef.current();
     });
     return () => {
       unsubscribe();
     };
-  }, [date]);
+  }, []);
 
   const tableNames = schedule.length > 0 
     ? schedule[0].tables.map(t => t.table_name)

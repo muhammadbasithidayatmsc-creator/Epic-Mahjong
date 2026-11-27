@@ -8,7 +8,49 @@ const RAW_KEY = (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_SU
 const cleanUrl = (RAW_URL || '').trim().replace(/\/+$/, '').replace(/\/rest\/v1\/?$/, '');
 const cleanKey = (RAW_KEY || '').trim();
 
+const SUPABASE_TIMEOUT_MS = 15000;
+
+const fetchWithTimeout = async (input, init = {}) => {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, SUPABASE_TIMEOUT_MS);
+
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('Koneksi ke database Supabase timeout (lebih dari 15 detik). Silakan periksa internet Anda dan coba lagi.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+};
+
 export const supabase = createClient(cleanUrl, cleanKey, {
+  global: {
+    fetch: fetchWithTimeout
+  },
   auth: {
     persistSession: false,
     autoRefreshToken: false,

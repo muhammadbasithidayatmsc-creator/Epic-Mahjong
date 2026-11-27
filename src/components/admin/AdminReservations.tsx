@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Search, 
   Calendar, 
@@ -71,6 +71,16 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
   // Delete modal state
   const [deleteTarget, setDeleteTarget] = useState<Reservation | null>(null);
 
+  const isFirstSearchMount = useRef(true);
+  const loadReservationsRef = useRef<() => Promise<void>>(async () => {});
+
+  // Keep manualTableId synced with available tables if loaded asynchronously
+  useEffect(() => {
+    if (tables.length > 0 && (!manualTableId || !tables.some(t => t.id === manualTableId))) {
+      setManualTableId(tables[0].id);
+    }
+  }, [tables, manualTableId]);
+
   const loadReservations = async () => {
     setLoading(true);
     try {
@@ -81,33 +91,40 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
       });
       setReservations(data);
     } catch (err: any) {
+      console.error('[AdminReservations] loadReservations error:', err);
       onErrorToast(err.message || 'Gagal memuat reservasi.');
     } finally {
       setLoading(false);
     }
   };
 
+  loadReservationsRef.current = loadReservations;
+
   useEffect(() => {
     loadReservations();
   }, [dateFilter, statusFilter]);
 
-  // Debounced search
+  // Debounced search (skip duplicate initial mount call)
   useEffect(() => {
+    if (isFirstSearchMount.current) {
+      isFirstSearchMount.current = false;
+      return;
+    }
     const timer = setTimeout(() => {
       loadReservations();
     }, 300);
     return () => clearTimeout(timer);
   }, [search]);
 
-  // Supabase Realtime multi-device synchronization
+  // Supabase Realtime multi-device synchronization (single persistent channel)
   useEffect(() => {
     const unsubscribe = api.subscribeToReservations(() => {
-      loadReservations();
+      loadReservationsRef.current();
     });
     return () => {
       unsubscribe();
     };
-  }, [dateFilter, statusFilter, search]);
+  }, []);
 
   // Handle Confirm Booking (PENDING -> CONFIRMED)
   const handleExecuteConfirm = async () => {
@@ -228,6 +245,8 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
   // Handle Manual Reservation
   const handleCreateManualReservation = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (manualSubmitting) return;
+
     if (!manualName.trim() || !manualPhone.trim() || !manualDate || !manualTableId) {
       onErrorToast('Harap lengkapi semua field wajib.');
       return;
@@ -264,8 +283,9 @@ export const AdminReservations: React.FC<AdminReservationsProps> = ({
       setManualPhone('');
       setManualNotes('');
       setManualSelectedTimes([]);
-      loadReservations();
+      await Promise.all([loadReservations(), loadManualSchedule(manualDate)]);
     } catch (err: any) {
+      console.error('[AdminReservations] Reservasi manual gagal:', err);
       onErrorToast(err.message || 'Gagal membuat reservasi manual.');
       loadManualSchedule(manualDate);
     } finally {

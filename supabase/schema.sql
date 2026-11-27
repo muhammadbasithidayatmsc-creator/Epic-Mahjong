@@ -183,3 +183,61 @@ INSERT INTO users (id, username, email, password_hash, role, full_name, is_activ
   ('usr-admin-01', 'superadmin', 'admin@epicmahjong.com', '$2b$10$wS26/f8V26gG0w4aGvBxe.0016u7V9zF8Z6P3Z3cOq2W2w0aC6x5q', 'SUPER_ADMIN', 'Super Admin Epic Mahjong', true),
   ('usr-owner-01', 'owner', 'owner@epicmahjong.com', '$2b$10$wS26/f8V26gG0w4aGvBxe.0016u7V9zF8Z6P3Z3cOq2W2w0aC6x5q', 'OWNER', 'Owner Epic Mahjong', true)
 ON CONFLICT (id) DO NOTHING;
+
+-- ==========================================================
+-- IDEMPOTENT MIGRATION & RLS / GRANT FIX (RUN IN SUPABASE SQL EDITOR)
+-- ==========================================================
+ALTER TABLE public.reservations ADD COLUMN IF NOT EXISTS nominal NUMERIC(12, 2) DEFAULT 0;
+ALTER TABLE public.reservations ADD COLUMN IF NOT EXISTS selected_slots JSONB DEFAULT '[]'::jsonb;
+ALTER TABLE public.reservations ADD COLUMN IF NOT EXISTS duration_hours INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE public.reservations ADD COLUMN IF NOT EXISTS start_time VARCHAR(10);
+ALTER TABLE public.reservations ADD COLUMN IF NOT EXISTS end_time VARCHAR(10);
+ALTER TABLE public.tables ADD COLUMN IF NOT EXISTS hourly_rate NUMERIC(12, 2) DEFAULT 150000;
+
+-- Ensure schema & table privileges for Supabase anon and authenticated roles
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.sessions TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.tables TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.reservations TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.settings TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.users TO anon, authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+
+-- Idempotent RLS Policies so Owner & Admin portals can read/write sessions, tables, reservations
+DROP POLICY IF EXISTS "Public can read tables" ON public.tables;
+DROP POLICY IF EXISTS "Service and anon full access on tables" ON public.tables;
+CREATE POLICY "Service and anon full access on tables" ON public.tables FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Public can read sessions" ON public.sessions;
+DROP POLICY IF EXISTS "Service and anon full access on sessions" ON public.sessions;
+CREATE POLICY "Service and anon full access on sessions" ON public.sessions FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Public can read settings" ON public.settings;
+DROP POLICY IF EXISTS "Service and anon full access on settings" ON public.settings;
+CREATE POLICY "Service and anon full access on settings" ON public.settings FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Public can read reservations for availability check" ON public.reservations;
+DROP POLICY IF EXISTS "Public can insert reservations" ON public.reservations;
+DROP POLICY IF EXISTS "Service and anon full access on reservations" ON public.reservations;
+CREATE POLICY "Service and anon full access on reservations" ON public.reservations FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Service and anon full access on users" ON public.users;
+CREATE POLICY "Service and anon full access on users" ON public.users FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+-- Realtime publications for reservations, sessions, and tables
+ALTER TABLE public.reservations REPLICA IDENTITY FULL;
+ALTER TABLE public.sessions REPLICA IDENTITY FULL;
+ALTER TABLE public.tables REPLICA IDENTITY FULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'reservations') THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.reservations;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'sessions') THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.sessions;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'tables') THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.tables;
+  END IF;
+END $$;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Plus, 
   Edit3, 
@@ -119,6 +119,8 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
 
   const isSuperAdminOrOwner = user.role === 'SUPER_ADMIN' || user.role === 'OWNER';
 
+  const loadSessionsRef = useRef<() => Promise<void>>(async () => {});
+
   const loadSessions = async () => {
     setLoading(true);
     try {
@@ -127,14 +129,26 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
       const sorted = [...data].sort((a, b) => a.start_time.localeCompare(b.start_time));
       setSessions(sorted);
     } catch (err: any) {
+      console.error('[AdminSessions] loadSessions error:', err);
       onErrorToast(err.message || 'Gagal memuat daftar sesi.');
     } finally {
       setLoading(false);
     }
   };
 
+  loadSessionsRef.current = loadSessions;
+
   useEffect(() => {
     loadSessions();
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = api.subscribeToReservations((payload) => {
+      if (!payload || payload.table === 'sessions' || payload.eventType === 'FOCUS') {
+        loadSessionsRef.current();
+      }
+    });
+    return () => unsubscribe();
   }, []);
 
   const openCreateModal = () => {
@@ -168,6 +182,7 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
 
   const handleSaveSession = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!formName.trim()) {
       onErrorToast('Nama sesi wajib diisi.');
       return;
@@ -190,6 +205,8 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
           end_time: formEnd,
           status: formStatus
         });
+        await loadSessions();
+        setModalOpen(false);
         onSuccessToast('Sesi jam bermain berhasil diperbarui.');
       } else {
         await api.createSession({
@@ -198,12 +215,13 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
           end_time: formEnd,
           status: formStatus
         });
+        await loadSessions();
+        setModalOpen(false);
         onSuccessToast('Sesi jam bermain baru berhasil ditambahkan.');
       }
-      setModalOpen(false);
-      loadSessions();
     } catch (err: any) {
-      onErrorToast(err.message || 'Gagal menyimpan sesi.');
+      console.error('[AdminSessions] Gagal menyimpan sesi:', err);
+      onErrorToast(err.message || 'Gagal memperbarui sesi.');
     } finally {
       setSaving(false);
     }

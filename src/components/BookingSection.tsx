@@ -346,20 +346,36 @@ export const BookingSection: React.FC<BookingSectionProps> = ({
     }
   };
 
+  const latestRefreshRef = useRef<{
+    fetchSchedule: (isSilent?: boolean) => Promise<void>;
+    loadSessions: () => Promise<void>;
+  }>({
+    fetchSchedule: async () => {},
+    loadSessions: async () => {}
+  });
+
+  latestRefreshRef.current = {
+    fetchSchedule: fetchScheduleAndAvailability,
+    loadSessions: loadSessionsData
+  };
+
   // Trigger fetch when date changes
   useEffect(() => {
     fetchScheduleAndAvailability();
   }, [selectedDate]);
 
-  // Supabase Realtime + Live synchronization for instant multi-device updates
+  // Supabase Realtime + Live synchronization for instant multi-device updates (single persistent channel)
   useEffect(() => {
     const unsubscribe = api.subscribeToReservations((payload) => {
-      fetchScheduleAndAvailability(true);
+      if (payload?.table === 'sessions') {
+        latestRefreshRef.current.loadSessions();
+      }
+      latestRefreshRef.current.fetchSchedule(true);
     });
     return () => {
       unsubscribe();
     };
-  }, [selectedDate, selectedTable, selectedSessions]);
+  }, []);
 
   // Check status of a specific table at a specific session from daySchedule
   const getSlotStatus = (tableId: string, session: PlaySession): 'AVAILABLE' | 'PENDING' | 'BOOKED' => {

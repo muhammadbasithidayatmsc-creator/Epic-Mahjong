@@ -15,8 +15,79 @@ import { supabase } from '../supabaseClient.js';
 const TOKEN_KEY = 'epic_mahjong_token';
 const LOCAL_RES_KEY = 'epic_mahjong_client_reservations';
 const LOCAL_SETTINGS_KEY = 'epic_mahjong_client_settings';
-const LOCAL_SESSIONS_KEY = 'epic_mahjong_client_sessions';
 const LOCAL_MIGRATED_KEY = 'epic_mahjong_supabase_migrated_v1';
+
+let hasCheckedLocalMigration = false;
+let inFlightTablesPromise: Promise<MahjongTable[]> | null = null;
+let inFlightPublicSessionsPromise: Promise<PlaySession[]> | null = null;
+
+export function parseSelectedSlots(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .flatMap(item => {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed.startsWith('[')) {
+            try {
+              const parsed = JSON.parse(trimmed);
+              return Array.isArray(parsed) ? parsed.map(v => String(v).trim()).filter(Boolean) : [trimmed];
+            } catch {
+              return [trimmed];
+            }
+          }
+          return trimmed ? [trimmed] : [];
+        }
+        return [];
+      })
+      .filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Array.isArray(parsed) ? parsed.map(v => String(v).trim()).filter(Boolean) : [];
+      } catch {
+        return [trimmed];
+      }
+    }
+    return trimmed.split(',').map(s => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+function formatSupabaseError(context: string, error: any, fallbackMsg: string): Error {
+  const code = error?.code || '';
+  const msg = error?.message || '';
+  const details = error?.details || '';
+  const hint = error?.hint || '';
+
+  console.error(`[Supabase] ${context} error:`, {
+    code,
+    message: msg,
+    details,
+    hint,
+    raw: error
+  });
+
+  if (code === '42501' || /row-level security|permission denied/i.test(msg)) {
+    return new Error(`${fallbackMsg} Akses ditolak oleh RLS/Permission Supabase (${code || '42501'}). Jalankan SQL policy terbaru di Supabase SQL Editor.`);
+  }
+  if (code === '23503') {
+    return new Error(`${fallbackMsg} Referensi data tidak valid atau masih terhubung dengan data lain (${details || msg}).`);
+  }
+  if (code === '23505') {
+    return new Error(`${fallbackMsg} Terjadi duplikasi data (${details || msg}). Silakan coba lagi.`);
+  }
+  if (code === 'PGRST204' || code === '42703') {
+    return new Error(`${fallbackMsg} Skema kolom database belum sinkron (${msg}).`);
+  }
+  if (msg) {
+    return new Error(`${fallbackMsg} (${msg})`);
+  }
+  return new Error(fallbackMsg);
+}
 
 export const DEFAULT_SESSIONS: PlaySession[] = [
   { session_id: 'ses-01', session_name: '10:00 – 11:00', start_time: '10:00', end_time: '11:00', status: 'ACTIVE', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' },
@@ -192,8 +263,9 @@ export function doSessionsOverlap(startA: string, endA: string, startB: string, 
 }
 
 export function reservationOverlapsTime(r: Reservation, slotStart: string, slotEnd: string): boolean {
-  if (r.selected_slots && Array.isArray(r.selected_slots) && r.selected_slots.length > 0) {
-    return r.selected_slots.some(slotStr => {
+  const slots = parseSelectedSlots(r.selected_slots);
+  if (slots.length > 0) {
+    return slots.some(slotStr => {
       const parts = slotStr.split(/[-–]/).map(p => p.trim());
       if (parts.length >= 2) {
         return doSessionsOverlap(slotStart, slotEnd, parts[0], parts[1]);
@@ -394,57 +466,85 @@ export const api = {
   // REALTIME SYNCHRONIZATION (SUPABASE)
   // ==========================================
   subscribeToReservations(callback: (payload?: any) => void): () => void {
-    const channelName = `realtime-res-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    const channelName = `realtime-epic-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let isDisposed = false;
 
-    // 1. Supabase Realtime channel on 'reservations' table
+    const triggerCallback = (payload?: any) => {
+      if (isDisposed) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        if (isDisposed) return;
+        try {
+          callback(payload);
+        } catch (e) {
+          console.warn('[Supabase Realtime] Callback execution warning:', e);
+        }
+      }, 150);
+    };
+
+    // 1. Supabase Realtime channel on reservations, sessions, and tables
     const channel = supabase
       .channel(channelName)
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'reservations' },
         (payload: any) => {
-          console.info('[Supabase Realtime] Event database diterima:', payload.eventType, payload.new?.booking_code || payload.old?.booking_code);
-          try {
-            callback(payload);
-          } catch (e) {
-            console.warn('[Supabase Realtime] Callback execution warning:', e);
-          }
+          console.info('[Supabase Realtime] Event reservations:', payload.eventType, payload.new?.booking_code || payload.old?.booking_code);
+          triggerCallback({ ...payload, table: 'reservations' });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'sessions' },
+        (payload: any) => {
+          console.info('[Supabase Realtime] Event sessions:', payload.eventType, payload.new?.session_id || payload.old?.session_id);
+          triggerCallback({ ...payload, table: 'sessions' });
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'tables' },
+        (payload: any) => {
+          console.info('[Supabase Realtime] Event tables:', payload.eventType, payload.new?.id || payload.old?.id);
+          triggerCallback({ ...payload, table: 'tables' });
         }
       )
       .subscribe((status: string, err?: any) => {
         if (status === 'SUBSCRIBED') {
-          console.info('[Supabase Realtime] Terhubung ke publikasi reservations via WebSocket.');
+          console.info('[Supabase Realtime] Terhubung ke publikasi reservations, sessions, dan tables via WebSocket.');
         } else if (status === 'CHANNEL_ERROR') {
-          console.warn('[Supabase Realtime] Status channel:', status, 'Detail:', err, '- Memastikan auto-sync interval aktif.');
+          console.warn('[Supabase Realtime] Status channel:', status, 'Detail:', err, '- Auto-sync fallback aktif.');
         } else if (status === 'TIMED_OUT') {
           console.warn('[Supabase Realtime] WebSocket timeout. Polling auto-sync siap menangani data.');
         }
       });
 
-    // 2. High-frequency background sync (every 5 seconds) to guarantee instant synchronization across devices
-    // even if Supabase Realtime publication is pending in Dashboard or on mobile network drops
+    // 2. Efficient background fallback polling (every 15 seconds, ONLY when tab is visible)
     const intervalId = setInterval(() => {
-      try {
-        callback({ eventType: 'POLL' });
-      } catch (_) {}
-    }, 5000);
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      triggerCallback({ eventType: 'POLL' });
+    }, 15000);
 
-    // 3. Tab visibility / device wake sync (triggers instantly when customer unlocks phone or opens tab or focuses window)
+    // 3. Tab visibility / device wake sync
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
-        try {
-          callback({ eventType: 'FOCUS' });
-        } catch (_) {}
+        triggerCallback({ eventType: 'FOCUS' });
       }
     };
     window.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleVisibility);
 
     // One-time safe offline migration from old localStorage if any
-    this.migrateLocalReservationsOnce().catch(() => {});
+    if (!hasCheckedLocalMigration) {
+      hasCheckedLocalMigration = true;
+      this.migrateLocalReservationsOnce().catch(() => {});
+    }
 
     // Clean unsubscribe teardown
     return () => {
+      isDisposed = true;
+      if (debounceTimer) clearTimeout(debounceTimer);
       try {
         supabase.removeChannel(channel);
       } catch (_) {}
@@ -537,57 +637,90 @@ export const api = {
   },
 
   async getTables(): Promise<MahjongTable[]> {
-    try {
-      const { data, error } = await supabase
-        .from('tables')
-        .select('*')
-        .eq('is_active', true)
-        .order('name', { ascending: true });
+    if (inFlightTablesPromise) return inFlightTablesPromise;
 
-      if (data && !error && Array.isArray(data) && data.length > 0) {
-        return data.map((t: any) => ({
-          id: t.id,
-          name: t.name,
-          capacity: t.capacity || 4,
-          description: t.description || '',
-          is_active: t.is_active ?? true,
-          features: Array.isArray(t.features) ? t.features : [],
-          hourly_rate: extractTableRate(t),
-          created_at: t.created_at,
-          updated_at: t.updated_at
-        }));
+    inFlightTablesPromise = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('tables')
+          .select('*')
+          .eq('is_active', true)
+          .order('name', { ascending: true });
+
+        if (error) {
+          console.error('[Supabase] getTables error:', error);
+        }
+
+        if (data && !error && Array.isArray(data) && data.length > 0) {
+          return data.map((t: any) => ({
+            id: t.id,
+            name: t.name,
+            capacity: t.capacity || 4,
+            description: t.description || '',
+            is_active: t.is_active ?? true,
+            features: Array.isArray(t.features) ? t.features : [],
+            hourly_rate: extractTableRate(t),
+            created_at: t.created_at,
+            updated_at: t.updated_at
+          }));
+        }
+      } catch (err) {
+        console.error('[Supabase] getTables exception:', err);
       }
-    } catch (err) {
-      console.warn('[Supabase] getTables error:', err);
-    }
+      return DEFAULT_TABLES;
+    })();
 
-    return DEFAULT_TABLES;
+    try {
+      return await inFlightTablesPromise;
+    } finally {
+      inFlightTablesPromise = null;
+    }
   },
 
   async getPublicSessions(): Promise<PlaySession[]> {
-    try {
-      const { data, error } = await supabase
-        .from('sessions')
-        .select('*')
-        .eq('status', 'ACTIVE')
-        .order('start_time', { ascending: true });
+    if (inFlightPublicSessionsPromise) return inFlightPublicSessionsPromise;
 
-      if (data && !error && Array.isArray(data) && data.length > 0) {
-        return data.map((s: any) => ({
-          session_id: s.session_id,
-          session_name: s.session_name,
-          start_time: s.start_time,
-          end_time: s.end_time,
-          status: s.status,
-          created_at: s.created_at,
-          updated_at: s.updated_at
-        }));
+    inFlightPublicSessionsPromise = (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('sessions')
+          .select('*')
+          .eq('status', 'ACTIVE')
+          .order('start_time', { ascending: true });
+
+        if (error) {
+          console.error('[Supabase] getPublicSessions error:', error);
+        }
+
+        if (data && !error && Array.isArray(data)) {
+          if (data.length > 0) {
+            return data.map((s: any) => ({
+              session_id: s.session_id,
+              session_name: s.session_name,
+              start_time: s.start_time,
+              end_time: s.end_time,
+              status: s.status,
+              created_at: s.created_at,
+              updated_at: s.updated_at
+            }));
+          }
+          // Check if table has inactive rows (so we don't accidentally show defaults if owner explicitly disabled all)
+          const { count } = await supabase.from('sessions').select('session_id', { count: 'exact', head: true });
+          if (typeof count === 'number' && count > 0) {
+            return [];
+          }
+        }
+      } catch (err) {
+        console.error('[Supabase] getPublicSessions exception:', err);
       }
-    } catch (err) {
-      console.warn('[Supabase] getPublicSessions error:', err);
-    }
+      return DEFAULT_SESSIONS;
+    })();
 
-    return DEFAULT_SESSIONS;
+    try {
+      return await inFlightPublicSessionsPromise;
+    } finally {
+      inFlightPublicSessionsPromise = null;
+    }
   },
 
   async getAvailability(date?: string, time?: string): Promise<TableWithAvailability[]> {
@@ -714,11 +847,19 @@ export const api = {
       .eq('reservation_date', reservationDate)
       .in('status', ['PENDING', 'CONFIRMED']);
 
-    if (error || !Array.isArray(activeRes)) {
-      return true; // proceed to insert where constraint or server check applies
+    if (error) {
+      throw formatSupabaseError(
+        'checkSlotAvailability',
+        error,
+        'Gagal memeriksa ketersediaan slot di database.'
+      );
     }
 
-    // Check each candidate slot
+    if (!Array.isArray(activeRes) || activeRes.length === 0) {
+      return true;
+    }
+
+    // Check each candidate slot independently (supports non-contiguous slots like 10:00–11:00 & 14:00–15:00)
     for (const candidate of candidateSlots) {
       const parts = candidate.split(/[-–]/).map(p => p.trim());
       if (parts.length >= 2) {
@@ -761,6 +902,13 @@ export const api = {
     formattedMessage?: string;
     adminPhone?: string;
   }> {
+    if (!payload.customer_name?.trim() || !payload.customer_phone?.trim()) {
+      throw new Error('Nama customer dan nomor WhatsApp wajib diisi.');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(payload.reservation_date || '')) {
+      throw new Error('Format tanggal bermain tidak valid.');
+    }
+
     // 1. Normalize slots & times
     let startTime = payload.start_time || payload.reservation_time || '10:00';
     let endTime = payload.end_time;
@@ -793,85 +941,112 @@ export const api = {
     const durationHours = payload.duration_hours || selectedSlots.length || 1;
     const sessionName = payload.session_name || `${durationHours} Jam Bermain`;
 
-    // 2. Strict Anti-Double Booking Check against Supabase
-    const isAvailable = await this.checkSlotAvailability(
-      payload.table_id,
-      payload.reservation_date,
-      selectedSlots
-    );
+    // 2. Parallel pre-checks (Anti-Double Booking + Tables + Sessions + Settings)
+    const [isAvailable, tables, sessions, settings] = await Promise.all([
+      this.checkSlotAvailability(payload.table_id, payload.reservation_date, selectedSlots),
+      this.getTables(),
+      this.getPublicSessions(),
+      this.getSettings()
+    ]);
 
     if (!isAvailable) {
       throw new Error('Maaf, salah satu slot jam yang dipilih baru saja dipesan oleh customer lain. Silakan pilih slot jam atau meja lainnya.');
     }
 
     // 3. Resolve table name and rate
-    const tables = await this.getTables();
     const table = tables.find(t => t.id === payload.table_id);
-    const tableName = table ? table.name : (payload.table_id.toUpperCase());
+    const tableName = table ? table.name : payload.table_id.toUpperCase();
     const tableRate = extractTableRate(table);
     const calculatedNominal = durationHours * tableRate;
 
-    // 4. Generate unique Booking ID
-    const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const bookingCode = `EM-${dateDigits}-${randomSuffix}`;
-
     // Resolve safe session_id to guarantee foreign key constraint to 'sessions' table
     let safeSessionId: string | null = null;
-    try {
-      const sessions = await this.getPublicSessions();
-      if (payload.session_id) {
-        const found = sessions.find(s => s.session_id === payload.session_id);
-        if (found) safeSessionId = found.session_id;
-      }
-      if (!safeSessionId && startTime) {
-        const foundByTime = sessions.find(s => s.start_time === startTime);
-        if (foundByTime) safeSessionId = foundByTime.session_id;
-      }
-    } catch (_) {}
+    if (payload.session_id) {
+      const found = sessions.find(s => s.session_id === payload.session_id);
+      if (found) safeSessionId = found.session_id;
+    }
+    if (!safeSessionId && startTime) {
+      const foundByTime = sessions.find(s => s.start_time === startTime);
+      if (foundByTime) safeSessionId = foundByTime.session_id;
+    }
 
-    const reservationPayload = {
-      booking_code: bookingCode,
-      customer_name: payload.customer_name.trim(),
-      customer_phone: payload.customer_phone.trim(),
-      reservation_date: payload.reservation_date,
-      reservation_time: startTime,
-      session_id: safeSessionId,
-      session_name: sessionName,
-      start_time: startTime,
-      end_time: endTime,
-      selected_slots: selectedSlots,
-      duration_hours: durationHours,
-      table_id: payload.table_id,
-      table_name: tableName,
-      guest_count: Number(payload.guest_count) || 4,
-      notes: (payload.notes || '').trim(),
-      nominal: calculatedNominal,
-      status: 'PENDING' as ReservationStatus
+    // 4. Generate unique Booking ID & insert into Supabase
+    const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
+    const buildPayload = (code: string, includeNominal = true) => {
+      const obj: Record<string, any> = {
+        booking_code: code,
+        customer_name: payload.customer_name.trim(),
+        customer_phone: payload.customer_phone.trim(),
+        reservation_date: payload.reservation_date,
+        reservation_time: startTime,
+        session_id: safeSessionId,
+        session_name: sessionName,
+        start_time: startTime,
+        end_time: endTime,
+        selected_slots: selectedSlots,
+        duration_hours: durationHours,
+        table_id: payload.table_id,
+        table_name: tableName,
+        guest_count: Number(payload.guest_count) || 4,
+        notes: (payload.notes || '').trim(),
+        status: 'PENDING' as ReservationStatus
+      };
+      if (includeNominal) {
+        obj.nominal = calculatedNominal;
+      }
+      return obj;
     };
 
-    // 5. Insert directly into Supabase
-    const { data: inserted, error: insertError } = await supabase
+    const generateBookingCode = () => {
+      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+      return `EM-${dateDigits}-${randomSuffix}`;
+    };
+
+    let bookingCode = generateBookingCode();
+    let { data: inserted, error: insertError } = await supabase
       .from('reservations')
-      .insert(reservationPayload)
+      .insert(buildPayload(bookingCode, true))
       .select()
       .single();
 
-    if (insertError) {
-      console.error('[Supabase] Insert reservation error:', insertError);
-      throw new Error(`Gagal menyimpan booking ke database: ${insertError.message}`);
+    if (insertError && (insertError.code === 'PGRST204' || insertError.code === '42703') && /nominal/i.test(insertError.message || '')) {
+      console.warn('[Supabase] Kolom nominal belum tersedia di tabel reservations, mencoba simpan tanpa nominal...');
+      const retryRes = await supabase
+        .from('reservations')
+        .insert(buildPayload(bookingCode, false))
+        .select()
+        .single();
+      inserted = retryRes.data;
+      insertError = retryRes.error;
+    } else if (insertError && insertError.code === '23505') {
+      bookingCode = generateBookingCode();
+      const retryRes = await supabase
+        .from('reservations')
+        .insert(buildPayload(bookingCode, true))
+        .select()
+        .single();
+      inserted = retryRes.data;
+      insertError = retryRes.error;
     }
 
+    if (insertError || !inserted) {
+      throw formatSupabaseError(
+        'createReservation',
+        insertError,
+        'Gagal menyimpan booking ke database.'
+      );
+    }
+
+    const parsedSlots = parseSelectedSlots(inserted.selected_slots);
     const savedReservation: Reservation = {
       ...inserted,
-      selected_slots: Array.isArray(inserted.selected_slots) ? inserted.selected_slots : selectedSlots
+      selected_slots: parsedSlots.length > 0 ? parsedSlots : selectedSlots
     };
 
     // Save local copy for offline cache
     saveLocalReservation(savedReservation);
 
-    // 6. Generate WhatsApp Links
-    const settings = await this.getSettings();
+    // 5. Generate WhatsApp Links
     const waLinks = buildWhatsAppLinks(settings.admin_whatsapp, {
       booking_code: savedReservation.booking_code,
       customer_name: savedReservation.customer_name,
@@ -1042,57 +1217,57 @@ export const api = {
     status?: string;
     search?: string;
   }): Promise<Reservation[]> {
-    try {
-      let query = supabase
-        .from('reservations')
-        .select('*');
+    let query = supabase
+      .from('reservations')
+      .select('*');
 
-      if (filters?.date) {
-        query = query.eq('reservation_date', filters.date);
-      }
-      if (filters?.startDate) {
-        query = query.gte('reservation_date', filters.startDate);
-      }
-      if (filters?.endDate) {
-        query = query.lte('reservation_date', filters.endDate);
-      }
-      if (filters?.tableId && filters.tableId !== 'ALL') {
-        query = query.eq('table_id', filters.tableId);
-      }
-      if (filters?.status && filters.status !== 'ALL') {
-        query = query.eq('status', filters.status);
-      }
-
-      query = query
-        .order('reservation_date', { ascending: false })
-        .order('reservation_time', { ascending: false })
-        .order('created_at', { ascending: false });
-
-      const { data, error } = await query;
-
-      if (!error && Array.isArray(data)) {
-        let list: Reservation[] = data.map((r: any) => ({
-          ...r,
-          selected_slots: Array.isArray(r.selected_slots) ? r.selected_slots : (r.selected_slots ? [r.selected_slots] : [])
-        }));
-
-        if (filters?.search) {
-          const s = filters.search.toLowerCase();
-          list = list.filter(
-            r => r.customer_name?.toLowerCase().includes(s) ||
-                 r.customer_phone?.includes(s) ||
-                 r.booking_code?.toLowerCase().includes(s) ||
-                 (r.table_name && r.table_name.toLowerCase().includes(s))
-          );
-        }
-
-        return list;
-      }
-    } catch (err) {
-      console.warn('[Supabase] getReservations error, checking local fallback:', err);
+    if (filters?.date) {
+      query = query.eq('reservation_date', filters.date);
+    }
+    if (filters?.startDate) {
+      query = query.gte('reservation_date', filters.startDate);
+    }
+    if (filters?.endDate) {
+      query = query.lte('reservation_date', filters.endDate);
+    }
+    if (filters?.tableId && filters.tableId !== 'ALL') {
+      query = query.eq('table_id', filters.tableId);
+    }
+    if (filters?.status && filters.status !== 'ALL') {
+      query = query.eq('status', filters.status);
     }
 
-    return getLocalReservations();
+    query = query
+      .order('reservation_date', { ascending: false })
+      .order('reservation_time', { ascending: false })
+      .order('created_at', { ascending: false });
+
+    const { data, error } = await query;
+
+    if (error) {
+      throw formatSupabaseError(
+        'getReservations',
+        error,
+        'Gagal memuat data reservasi dari Supabase.'
+      );
+    }
+
+    let list: Reservation[] = (Array.isArray(data) ? data : []).map((r: any) => ({
+      ...r,
+      selected_slots: parseSelectedSlots(r.selected_slots)
+    }));
+
+    if (filters?.search) {
+      const s = filters.search.toLowerCase();
+      list = list.filter(
+        r => r.customer_name?.toLowerCase().includes(s) ||
+             r.customer_phone?.includes(s) ||
+             r.booking_code?.toLowerCase().includes(s) ||
+             (r.table_name && r.table_name.toLowerCase().includes(s))
+      );
+    }
+
+    return list;
   },
 
   async createManualReservation(payload: {
@@ -1111,89 +1286,141 @@ export const api = {
     notes?: string;
     status?: ReservationStatus;
   }): Promise<{ success: boolean; reservation: Reservation }> {
-    // 1. Normalize slots
-    const selectedSlots = payload.selected_slots && payload.selected_slots.length > 0
-      ? payload.selected_slots
-      : [`${payload.reservation_time}–${payload.end_time || '11:00'}`];
+    if (!payload.customer_name?.trim() || !payload.customer_phone?.trim()) {
+      throw new Error('Nama customer dan WhatsApp customer wajib diisi.');
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(payload.reservation_date || '')) {
+      throw new Error('Format tanggal bermain tidak valid.');
+    }
+    if (!payload.table_id) {
+      throw new Error('Meja bermain wajib dipilih.');
+    }
 
-    // 2. Strict Anti-Double Booking Check against Supabase
-    const isAvailable = await this.checkSlotAvailability(
-      payload.table_id,
-      payload.reservation_date,
-      selectedSlots
-    );
+    // 1. Normalize & sort slots chronologically (supports non-contiguous slots like 10:00–11:00 and 14:00–15:00)
+    const rawSlots = payload.selected_slots && payload.selected_slots.length > 0
+      ? [...payload.selected_slots]
+      : [`${payload.reservation_time || '10:00'}–${payload.end_time || '11:00'}`];
+
+    const selectedSlots = rawSlots
+      .map(s => String(s).trim())
+      .filter(Boolean)
+      .sort((a, b) => {
+        const tA = parseTimeToMinutes(a.split(/[-–]/)[0]?.trim() || '');
+        const tB = parseTimeToMinutes(b.split(/[-–]/)[0]?.trim() || '');
+        return tA - tB;
+      });
+
+    const firstParts = selectedSlots[0]?.split(/[-–]/).map(p => p.trim()) || [];
+    const lastParts = selectedSlots[selectedSlots.length - 1]?.split(/[-–]/).map(p => p.trim()) || [];
+    const normalizedStart = payload.start_time || firstParts[0] || payload.reservation_time || '10:00';
+    const normalizedEnd = payload.end_time || lastParts[1] || '11:00';
+
+    // 2. Parallel Pre-checks: Anti-Double Booking + Tables + Public Sessions
+    const [isAvailable, tables, sessions] = await Promise.all([
+      this.checkSlotAvailability(payload.table_id, payload.reservation_date, selectedSlots),
+      this.getTables(),
+      this.getPublicSessions()
+    ]);
 
     if (!isAvailable) {
-      throw new Error('Konflik Jadwal: Meja ini sudah terisi oleh reservasi lain pada slot waktu yang dipilih.');
+      throw new Error('Konflik Jadwal: Meja ini sudah terisi oleh reservasi lain pada salah satu slot waktu yang dipilih.');
     }
 
     // 3. Resolve table name and rate
-    const tables = await this.getTables();
     const table = tables.find(t => t.id === payload.table_id);
-    const tableName = table ? table.name : payload.table_id;
+    const tableName = table ? table.name : payload.table_id.toUpperCase();
     const tableRate = extractTableRate(table);
     const durationHours = payload.duration_hours || selectedSlots.length || 1;
     const calculatedNominal = durationHours * tableRate;
 
-    // Disallow COMPLETED status for new manual bookings (only CONFIRMED or CANCELLED / PENDING)
+    // Disallow COMPLETED status for new manual bookings (only CONFIRMED / PENDING / CANCELLED)
     let initialStatus: ReservationStatus = 'CONFIRMED';
     if (payload.status === 'PENDING' || payload.status === 'CANCELLED') {
       initialStatus = payload.status;
     }
 
-    // 4. Generate booking code
-    const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const bookingCode = `EM-${dateDigits}-${randomSuffix}`;
-
-    // Resolve safe session_id
+    // Resolve safe session_id (must exist in sessions table or null due to FK ON DELETE SET NULL)
     let safeSessionId: string | null = null;
-    try {
-      const sessions = await this.getPublicSessions();
-      if (payload.session_id) {
-        const found = sessions.find(s => s.session_id === payload.session_id);
-        if (found) safeSessionId = found.session_id;
-      }
-      if (!safeSessionId && payload.reservation_time) {
-        const foundByTime = sessions.find(s => s.start_time === payload.reservation_time);
-        if (foundByTime) safeSessionId = foundByTime.session_id;
-      }
-    } catch (_) {}
+    if (payload.session_id) {
+      const found = sessions.find(s => s.session_id === payload.session_id);
+      if (found) safeSessionId = found.session_id;
+    }
+    if (!safeSessionId && normalizedStart) {
+      const foundByTime = sessions.find(s => s.start_time === normalizedStart);
+      if (foundByTime) safeSessionId = foundByTime.session_id;
+    }
 
-    const reservationPayload = {
-      booking_code: bookingCode,
-      customer_name: payload.customer_name.trim(),
-      customer_phone: payload.customer_phone.trim(),
-      reservation_date: payload.reservation_date,
-      reservation_time: payload.reservation_time,
-      session_id: safeSessionId,
-      session_name: payload.session_name || `${selectedSlots.length} Jam Bermain`,
-      start_time: payload.start_time || payload.reservation_time,
-      end_time: payload.end_time || null,
-      selected_slots: selectedSlots,
-      duration_hours: durationHours,
-      table_id: payload.table_id,
-      table_name: tableName,
-      guest_count: payload.guest_count,
-      notes: payload.notes || '',
-      nominal: calculatedNominal,
-      status: initialStatus
+    // 4. Generate booking code & build payload
+    const dateDigits = payload.reservation_date.replace(/[^0-9]/g, '');
+    const generateBookingCode = () => {
+      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+      return `EM-${dateDigits}-${randomSuffix}`;
     };
 
-    const { data: inserted, error } = await supabase
+    const buildInsertPayload = (code: string, includeNominal = true) => {
+      const obj: Record<string, any> = {
+        booking_code: code,
+        customer_name: payload.customer_name.trim(),
+        customer_phone: payload.customer_phone.trim(),
+        reservation_date: payload.reservation_date,
+        reservation_time: normalizedStart,
+        session_id: safeSessionId,
+        session_name: payload.session_name || `${selectedSlots.length} Jam Bermain`,
+        start_time: normalizedStart,
+        end_time: normalizedEnd,
+        selected_slots: selectedSlots,
+        duration_hours: durationHours,
+        table_id: payload.table_id,
+        table_name: tableName,
+        guest_count: Number(payload.guest_count) || 4,
+        notes: (payload.notes || '').trim(),
+        status: initialStatus
+      };
+      if (includeNominal) {
+        obj.nominal = calculatedNominal;
+      }
+      return obj;
+    };
+
+    let bookingCode = generateBookingCode();
+    let { data: inserted, error } = await supabase
       .from('reservations')
-      .insert(reservationPayload)
+      .insert(buildInsertPayload(bookingCode, true))
       .select()
       .single();
 
-    if (error) {
-      console.error('[Supabase] createManualReservation error:', error);
-      throw new Error(`Gagal menyimpan booking manual: ${error.message}`);
+    if (error && (error.code === 'PGRST204' || error.code === '42703') && /nominal/i.test(error.message || '')) {
+      console.warn('[Supabase] Kolom nominal belum tersedia di tabel reservations, mencoba simpan manual tanpa nominal...');
+      const retryRes = await supabase
+        .from('reservations')
+        .insert(buildInsertPayload(bookingCode, false))
+        .select()
+        .single();
+      inserted = retryRes.data;
+      error = retryRes.error;
+    } else if (error && error.code === '23505') {
+      bookingCode = generateBookingCode();
+      const retryRes = await supabase
+        .from('reservations')
+        .insert(buildInsertPayload(bookingCode, true))
+        .select()
+        .single();
+      inserted = retryRes.data;
+      error = retryRes.error;
     }
 
+    if (error || !inserted) {
+      throw formatSupabaseError(
+        'createManualReservation',
+        error,
+        'Gagal menyimpan reservasi manual ke Supabase.'
+      );
+    }
+
+    const parsedSlots = parseSelectedSlots(inserted.selected_slots);
     const saved: Reservation = {
       ...inserted,
-      selected_slots: Array.isArray(inserted.selected_slots) ? inserted.selected_slots : selectedSlots
+      selected_slots: parsedSlots.length > 0 ? parsedSlots : selectedSlots
     };
 
     saveLocalReservation(saved);
@@ -1293,37 +1520,33 @@ export const api = {
       .select()
       .single();
 
-    if (!error && data) {
-      return {
-        success: true,
-        table: {
-          ...data,
-          hourly_rate: rate
-        }
-      };
+    if (error || !data) {
+      throw formatSupabaseError('createTable', error, 'Gagal menambahkan meja baru ke Supabase.');
     }
+
     return {
       success: true,
       table: {
-        id: newId,
-        name: payload.name || 'NEW TABLE',
-        capacity: payload.capacity || 4,
-        description: payload.description || '',
-        is_active: payload.is_active ?? true,
-        features: features,
-        hourly_rate: rate,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString()
+        ...data,
+        hourly_rate: rate
       }
     };
   },
 
   async updateTable(id: string, payload: Partial<MahjongTable>): Promise<{ success: boolean; table: MahjongTable }> {
     // 1. Fetch current table to preserve/augment features
-    const { data: existingTable } = await supabase.from('tables').select('*').eq('id', id).maybeSingle();
-    
-    let currentFeatures: string[] = Array.isArray(payload.features) 
-      ? [...payload.features] 
+    const { data: existingTable, error: fetchErr } = await supabase
+      .from('tables')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (fetchErr) {
+      throw formatSupabaseError('updateTable(fetch)', fetchErr, 'Gagal membaca data meja dari Supabase.');
+    }
+
+    let currentFeatures: string[] = Array.isArray(payload.features)
+      ? [...payload.features]
       : (existingTable && Array.isArray(existingTable.features) ? [...existingTable.features] : []);
 
     let targetRate = payload.hourly_rate;
@@ -1352,20 +1575,22 @@ export const api = {
         .update({ ...updatePayload, hourly_rate: targetRate })
         .eq('id', id)
         .select()
-        .single();
-      
+        .maybeSingle();
+
       if (!attempt.error && attempt.data) {
         updatedData = attempt.data;
-      } else {
+      } else if (attempt.error && (attempt.error.code === 'PGRST204' || attempt.error.code === '42703')) {
         // Fallback without hourly_rate column (relying on features JSONB)
         const fb = await supabase
           .from('tables')
           .update(updatePayload)
           .eq('id', id)
           .select()
-          .single();
+          .maybeSingle();
         updatedData = fb.data;
         updateError = fb.error;
+      } else {
+        updateError = attempt.error;
       }
     } else {
       const res = await supabase
@@ -1373,38 +1598,33 @@ export const api = {
         .update(updatePayload)
         .eq('id', id)
         .select()
-        .single();
+        .maybeSingle();
       updatedData = res.data;
       updateError = res.error;
     }
 
-    if (!updateError && updatedData) {
-      return {
-        success: true,
-        table: {
-          ...updatedData,
-          hourly_rate: targetRate
-        }
-      };
+    if (updateError) {
+      throw formatSupabaseError('updateTable', updateError, 'Gagal memperbarui data meja & tarif di Supabase.');
+    }
+
+    if (!updatedData) {
+      throw new Error(`Data meja dengan ID "${id}" tidak ditemukan di database.`);
     }
 
     return {
       success: true,
       table: {
-        id,
-        name: payload.name || id,
-        capacity: payload.capacity || 4,
-        description: payload.description || '',
-        is_active: payload.is_active ?? true,
-        features: currentFeatures,
-        hourly_rate: targetRate,
-        updated_at: new Date().toISOString()
+        ...updatedData,
+        hourly_rate: targetRate
       }
     };
   },
 
   async deleteTable(id: string): Promise<{ success: boolean }> {
-    await supabase.from('tables').delete().eq('id', id);
+    const { error } = await supabase.from('tables').delete().eq('id', id);
+    if (error) {
+      throw formatSupabaseError('deleteTable', error, 'Gagal menghapus meja dari Supabase.');
+    }
     return { success: true };
   },
 
@@ -1519,17 +1739,30 @@ export const api = {
 
   // SESSIONS
   async getSessions(activeOnly = false): Promise<PlaySession[]> {
-    try {
-      let query = supabase.from('sessions').select('*').order('start_time', { ascending: true });
-      if (activeOnly) {
-        query = query.eq('status', 'ACTIVE');
-      }
-      const { data, error } = await query;
-      if (!error && Array.isArray(data) && data.length > 0) {
-        return data;
-      }
-    } catch (_) {}
-    return activeOnly ? DEFAULT_SESSIONS.filter(s => s.status === 'ACTIVE') : DEFAULT_SESSIONS;
+    let query = supabase.from('sessions').select('*').order('start_time', { ascending: true });
+    if (activeOnly) {
+      query = query.eq('status', 'ACTIVE');
+    }
+    const { data, error } = await query;
+
+    if (error) {
+      console.error('[Supabase] getSessions error:', error);
+      throw formatSupabaseError('getSessions', error, 'Gagal memuat daftar sesi dari Supabase.');
+    }
+
+    if (Array.isArray(data) && data.length > 0) {
+      return data;
+    }
+
+    // Only use DEFAULT_SESSIONS if DB sessions table is genuinely empty (unseeded)
+    if (!activeOnly) {
+      return DEFAULT_SESSIONS;
+    }
+    const { count } = await supabase.from('sessions').select('session_id', { count: 'exact', head: true });
+    if (typeof count === 'number' && count > 0) {
+      return [];
+    }
+    return DEFAULT_SESSIONS.filter(s => s.status === 'ACTIVE');
   },
 
   async createSession(payload: {
@@ -1538,44 +1771,102 @@ export const api = {
     end_time: string;
     status?: SessionStatus;
   }): Promise<PlaySession> {
-    const newSessionId = `ses-${Date.now().toString().slice(-5)}`;
+    const cleanName = (payload.session_name || '').trim();
+    const cleanStart = (payload.start_time || '').trim();
+    const cleanEnd = (payload.end_time || '').trim();
+
+    if (!cleanName || !cleanStart || !cleanEnd) {
+      throw new Error('Nama sesi, jam mulai, dan jam selesai wajib diisi.');
+    }
+    if (cleanStart === cleanEnd) {
+      throw new Error('Jam mulai dan jam selesai tidak boleh sama.');
+    }
+
+    const newSessionId = `ses-${Date.now().toString().slice(-6)}`;
     const { data, error } = await supabase
       .from('sessions')
       .insert({
         session_id: newSessionId,
-        session_name: payload.session_name,
-        start_time: payload.start_time,
-        end_time: payload.end_time,
+        session_name: cleanName.slice(0, 50),
+        start_time: cleanStart,
+        end_time: cleanEnd,
         status: payload.status || 'ACTIVE'
       })
       .select()
       .single();
 
-    if (!error && data) return data;
-    return {
-      session_id: newSessionId,
-      session_name: payload.session_name,
-      start_time: payload.start_time,
-      end_time: payload.end_time,
-      status: payload.status || 'ACTIVE',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
+    if (error || !data) {
+      throw formatSupabaseError('createSession', error, 'Gagal menambahkan sesi baru ke Supabase.');
+    }
+
+    return data;
   },
 
   async updateSession(id: string, payload: Partial<PlaySession>): Promise<PlaySession> {
+    if (!id) {
+      throw new Error('ID sesi tidak valid.');
+    }
+
+    const updateFields: Record<string, any> = {
+      updated_at: new Date().toISOString()
+    };
+    if (payload.session_name !== undefined) {
+      const cleanName = payload.session_name.trim();
+      if (!cleanName) throw new Error('Nama sesi wajib diisi.');
+      updateFields.session_name = cleanName.slice(0, 50);
+    }
+    if (payload.start_time !== undefined) {
+      updateFields.start_time = payload.start_time.trim();
+    }
+    if (payload.end_time !== undefined) {
+      updateFields.end_time = payload.end_time.trim();
+    }
+    if (payload.status !== undefined) {
+      updateFields.status = payload.status;
+    }
+
+    if (updateFields.start_time && updateFields.end_time && updateFields.start_time === updateFields.end_time) {
+      throw new Error('Jam mulai dan jam selesai tidak boleh sama.');
+    }
+
+    // 1. Try updating existing row in Supabase by PK `session_id`
     const { data, error } = await supabase
       .from('sessions')
-      .update({
-        ...payload,
-        updated_at: new Date().toISOString()
-      })
+      .update(updateFields)
       .eq('session_id', id)
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      throw formatSupabaseError('updateSession', error, 'Gagal memperbarui sesi.');
+    }
+
+    if (data) {
+      return data;
+    }
+
+    // 2. Fallback: row came from DEFAULT_SESSIONS (not yet seeded in Supabase) -> upsert by session_id
+    const defaultMatch = DEFAULT_SESSIONS.find(s => s.session_id === id);
+    const upsertPayload = {
+      session_id: id,
+      session_name: updateFields.session_name || defaultMatch?.session_name || `${updateFields.start_time || '10:00'} – ${updateFields.end_time || '11:00'}`,
+      start_time: updateFields.start_time || defaultMatch?.start_time || '10:00',
+      end_time: updateFields.end_time || defaultMatch?.end_time || '11:00',
+      status: updateFields.status || defaultMatch?.status || 'ACTIVE',
+      updated_at: updateFields.updated_at
+    };
+
+    const { data: upserted, error: upsertError } = await supabase
+      .from('sessions')
+      .upsert(upsertPayload, { onConflict: 'session_id' })
       .select()
       .single();
 
-    if (!error && data) return data;
-    throw new Error('Gagal memperbarui sesi.');
+    if (upsertError || !upserted) {
+      throw formatSupabaseError('updateSession(upsert)', upsertError, 'Gagal memperbarui sesi.');
+    }
+
+    return upserted;
   },
 
   async toggleSessionStatus(id: string, status: SessionStatus): Promise<PlaySession> {
@@ -1587,7 +1878,18 @@ export const api = {
     if (!error) {
       return { success: true, message: 'Sesi berhasil dihapus.' };
     }
-    return { success: false, message: error.message };
+
+    // If referenced by existing reservations with ON DELETE RESTRICT, deactivate instead
+    if (error.code === '23503') {
+      await this.updateSession(id, { status: 'INACTIVE' });
+      return {
+        success: true,
+        deactivated: true,
+        message: 'Sesi dinonaktifkan (INACTIVE) karena memiliki riwayat reservasi.'
+      };
+    }
+
+    throw formatSupabaseError('deleteSession', error, 'Gagal menghapus sesi.');
   },
 
   async batchSetSessions(newSessions: Array<{ session_name: string; start_time: string; end_time: string; status?: SessionStatus }>): Promise<PlaySession[]> {
@@ -1595,23 +1897,47 @@ export const api = {
       throw new Error('Daftar sesi tidak boleh kosong.');
     }
 
+    // Fetch existing sessions first so we can replace cleanly after insert succeeds
+    const { data: existingRows, error: fetchErr } = await supabase
+      .from('sessions')
+      .select('session_id');
+
+    if (fetchErr) {
+      throw formatSupabaseError('batchSetSessions(fetch)', fetchErr, 'Gagal membaca konfigurasi sesi saat ini.');
+    }
+
+    const oldIds = (existingRows || []).map((r: any) => r.session_id).filter(Boolean);
+    const stamp = Date.now();
     const toInsert = newSessions.map((s, idx) => ({
-      session_id: `ses-${Date.now()}-${idx + 1}`,
-      session_name: s.session_name.trim() || `Sesi ${idx + 1}`,
+      session_id: `ses-${stamp}-${idx + 1}`,
+      session_name: (s.session_name.trim() || `Sesi ${idx + 1}`).slice(0, 50),
       start_time: s.start_time,
       end_time: s.end_time,
       status: s.status || 'ACTIVE'
     }));
 
     const { data, error } = await supabase.from('sessions').insert(toInsert).select();
-    if (!error && Array.isArray(data) && data.length > 0) {
-      return data;
+    if (error || !Array.isArray(data) || data.length === 0) {
+      throw formatSupabaseError('batchSetSessions(insert)', error, 'Gagal menyimpan konfigurasi sesi ke Supabase.');
     }
-    return toInsert.map(s => ({
-      ...s,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }));
+
+    // Clean up replaced old sessions
+    if (oldIds.length > 0) {
+      const { error: delErr } = await supabase
+        .from('sessions')
+        .delete()
+        .in('session_id', oldIds);
+
+      if (delErr) {
+        console.warn('[Supabase] batchSetSessions old delete fallback to INACTIVE:', delErr);
+        await supabase
+          .from('sessions')
+          .update({ status: 'INACTIVE', updated_at: new Date().toISOString() })
+          .in('session_id', oldIds);
+      }
+    }
+
+    return data;
   },
 
   async updateSettings(payload: Partial<BusinessSettings>): Promise<{ success: boolean; settings: BusinessSettings }> {
@@ -1625,9 +1951,10 @@ export const api = {
       .select()
       .single();
 
-    if (!error && data) {
-      return { success: true, settings: data };
+    if (error || !data) {
+      throw formatSupabaseError('updateSettings', error, 'Gagal menyimpan pengaturan bisnis ke Supabase.');
     }
-    return { success: true, settings: DEFAULT_SETTINGS };
+
+    return { success: true, settings: data };
   }
 };

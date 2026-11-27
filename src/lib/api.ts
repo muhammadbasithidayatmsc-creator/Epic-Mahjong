@@ -648,7 +648,7 @@ export const api = {
           .order('name', { ascending: true });
 
         if (error) {
-          console.error('[Supabase] getTables error:', error);
+          console.warn('[Supabase] getTables fallback to defaults:', error.message || error);
         }
 
         if (data && !error && Array.isArray(data) && data.length > 0) {
@@ -665,7 +665,7 @@ export const api = {
           }));
         }
       } catch (err) {
-        console.error('[Supabase] getTables exception:', err);
+        console.warn('[Supabase] getTables fallback exception:', err);
       }
       return DEFAULT_TABLES;
     })();
@@ -689,7 +689,7 @@ export const api = {
           .order('start_time', { ascending: true });
 
         if (error) {
-          console.error('[Supabase] getPublicSessions error:', error);
+          console.warn('[Supabase] getPublicSessions fallback to defaults:', error.message || error);
         }
 
         if (data && !error && Array.isArray(data)) {
@@ -711,7 +711,7 @@ export const api = {
           }
         }
       } catch (err) {
-        console.error('[Supabase] getPublicSessions exception:', err);
+        console.warn('[Supabase] getPublicSessions fallback exception:', err);
       }
       return DEFAULT_SESSIONS;
     })();

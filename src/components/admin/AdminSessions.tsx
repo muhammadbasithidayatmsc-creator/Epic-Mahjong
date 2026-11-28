@@ -97,7 +97,8 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
   onErrorToast
 }) => {
   const [sessions, setSessions] = useState<PlaySession[]>([]);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [editingSession, setEditingSession] = useState<PlaySession | null>(null);
 
@@ -119,19 +120,31 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
 
   const isSuperAdminOrOwner = user.role === 'SUPER_ADMIN' || user.role === 'OWNER';
 
-  const loadSessionsRef = useRef<() => Promise<void>>(async () => {});
+  const isFetchingRef = useRef<boolean>(false);
+  const loadSessionsRef = useRef<(isSilent?: boolean) => Promise<void>>(async () => {});
 
-  const loadSessions = async () => {
-    setLoading(true);
+  const loadSessions = async (isSilent = false) => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    if (!isSilent) {
+      setLoading(true);
+      setLoadError(null);
+    }
     try {
       const data = await api.getSessions(false);
       // Sort sessions by start_time
       const sorted = [...data].sort((a, b) => a.start_time.localeCompare(b.start_time));
       setSessions(sorted);
+      setLoadError(null);
     } catch (err: any) {
+      const errMsg = err?.message || 'Gagal memuat daftar sesi dari Supabase.';
       console.error('[AdminSessions] loadSessions error:', err);
-      onErrorToast(err.message || 'Gagal memuat daftar sesi.');
+      setLoadError(errMsg);
+      if (!isSilent) {
+        onErrorToast(errMsg);
+      }
     } finally {
+      isFetchingRef.current = false;
       setLoading(false);
     }
   };
@@ -139,13 +152,13 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
   loadSessionsRef.current = loadSessions;
 
   useEffect(() => {
-    loadSessions();
+    loadSessions(false);
   }, []);
 
   useEffect(() => {
     const unsubscribe = api.subscribeToReservations((payload) => {
-      if (!payload || payload.table === 'sessions' || payload.eventType === 'FOCUS') {
-        loadSessionsRef.current();
+      if (payload?.table === 'sessions' || payload?.eventType === 'FOCUS') {
+        loadSessionsRef.current(true);
       }
     });
     return () => unsubscribe();
@@ -173,9 +186,10 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
     const newStatus: SessionStatus = session.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
     try {
       await api.toggleSessionStatus(session.session_id, newStatus);
+      await loadSessions(true);
       onSuccessToast(`Status ${session.session_name} diubah menjadi ${newStatus}.`);
-      loadSessions();
     } catch (err: any) {
+      console.error('[AdminSessions] handleToggleStatus error:', err);
       onErrorToast(err.message || 'Gagal mengubah status sesi.');
     }
   };
@@ -232,14 +246,15 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
     setDeleting(true);
     try {
       const res = await api.deleteSession(deleteTarget.session_id);
+      setDeleteTarget(null);
+      await loadSessions(true);
       if (res.deactivated) {
         onSuccessToast(res.message || 'Sesi dinonaktifkan karena terdapat riwayat reservasi.');
       } else {
         onSuccessToast(res.message || 'Sesi berhasil dihapus.');
       }
-      setDeleteTarget(null);
-      loadSessions();
     } catch (err: any) {
+      console.error('[AdminSessions] handleConfirmDelete error:', err);
       onErrorToast(err.message || 'Gagal menghapus sesi.');
     } finally {
       setDeleting(false);
@@ -362,10 +377,11 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
     try {
       const res = await api.batchSetSessions(batchItems);
       const count = Array.isArray(res) ? res.length : batchItems.length;
-      onSuccessToast(`Berhasil menerapkan ${count} sesi jam bermain.`);
       setBatchModalOpen(false);
-      loadSessions();
+      await loadSessions(true);
+      onSuccessToast(`Berhasil menerapkan ${count} sesi jam bermain.`);
     } catch (err: any) {
+      console.error('[AdminSessions] handleSaveBatch error:', err);
       onErrorToast(err.message || 'Gagal menyimpan konfigurasi sesi.');
     } finally {
       setBatchSaving(false);
@@ -396,8 +412,8 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
 
         <div className="flex items-center gap-2.5 flex-wrap">
           <button
-            onClick={loadSessions}
-            className="p-2.5 rounded-xl border border-slate-700 bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-colors"
+            onClick={() => loadSessions(false)}
+            className="p-2.5 rounded-xl border border-slate-700 bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-colors cursor-pointer"
             title="Segarkan daftar sesi"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -431,15 +447,21 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
       <div className="grid grid-cols-3 gap-3 sm:gap-4">
         <div className="p-4 rounded-xl bg-[#111724] border border-slate-800">
           <div className="text-[11px] text-slate-400 font-semibold uppercase">Total Sesi</div>
-          <div className="text-2xl font-extrabold font-mono text-slate-100 mt-1">{sessions.length}</div>
+          <div className="text-2xl font-extrabold font-mono text-slate-100 mt-1">
+            {loadError && sessions.length === 0 ? '—' : sessions.length}
+          </div>
         </div>
         <div className="p-4 rounded-xl bg-[#111724] border border-emerald-500/20">
           <div className="text-[11px] text-emerald-400 font-semibold uppercase">Sesi Aktif</div>
-          <div className="text-2xl font-extrabold font-mono text-emerald-400 mt-1">{activeCount}</div>
+          <div className="text-2xl font-extrabold font-mono text-emerald-400 mt-1">
+            {loadError && sessions.length === 0 ? '—' : activeCount}
+          </div>
         </div>
         <div className="p-4 rounded-xl bg-[#111724] border border-slate-800">
           <div className="text-[11px] text-slate-400 font-semibold uppercase">Sesi Nonaktif</div>
-          <div className="text-2xl font-extrabold font-mono text-slate-400 mt-1">{inactiveCount}</div>
+          <div className="text-2xl font-extrabold font-mono text-slate-400 mt-1">
+            {loadError && sessions.length === 0 ? '—' : inactiveCount}
+          </div>
         </div>
       </div>
 
@@ -458,17 +480,39 @@ export const AdminSessions: React.FC<AdminSessionsProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/80">
-              {loading ? (
+              {loading && sessions.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-12 text-center text-slate-400">
                     <RefreshCw className="w-6 h-6 mx-auto animate-spin text-amber-400 mb-2" />
                     Memuat daftar sesi...
                   </td>
                 </tr>
+              ) : loadError && sessions.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-10 px-6 text-center">
+                    <div className="max-w-md mx-auto space-y-3">
+                      <AlertCircle className="w-7 h-7 mx-auto text-rose-400" />
+                      <div className="text-sm font-bold text-rose-300">
+                        Gagal Memuat Daftar Sesi dari Supabase
+                      </div>
+                      <p className="text-xs text-slate-400 leading-relaxed">
+                        {loadError}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => loadSessions(false)}
+                        className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-md transition-all cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Coba Lagi</span>
+                      </button>
+                    </div>
+                  </td>
+                </tr>
               ) : sessions.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-10 text-center text-slate-400">
-                    Belum ada sesi bermain. Klik <strong>Tambah Sesi Baru</strong> untuk membuat sesi.
+                    Belum ada sesi bermain di database. Klik <strong>Tambah Sesi Baru</strong> untuk membuat sesi.
                   </td>
                 </tr>
               ) : (

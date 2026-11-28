@@ -10,7 +10,7 @@ import {
   PlaySession,
   SessionStatus
 } from '../types';
-import { supabase } from '../supabaseClient.js';
+import { supabase, getSupabaseDiagnostics } from '../supabaseClient.js';
 
 const TOKEN_KEY = 'epic_mahjong_token';
 const LOCAL_RES_KEY = 'epic_mahjong_client_reservations';
@@ -57,21 +57,58 @@ export function parseSelectedSlots(raw: unknown): string[] {
   return [];
 }
 
-function formatSupabaseError(context: string, error: any, fallbackMsg: string): Error {
+function formatSupabaseError(context: string, error: any, fallbackMsg: string, tableName?: string): Error {
   const code = error?.code || '';
   const msg = error?.message || '';
   const details = error?.details || '';
   const hint = error?.hint || '';
+  const status = error?.status ?? error?.statusCode ?? null;
+  const diag = getSupabaseDiagnostics();
+  const endpoint = tableName ? `${diag.restBaseUrl}/${tableName}` : diag.restBaseUrl;
 
-  console.error(`[Supabase] ${context} error:`, {
+  const isNetwork = /failed to fetch|load failed|networkerror|network request failed|err_name_not_resolved|enotfound/i.test(msg);
+  const isTimeout = /timeout|abort/i.test(msg);
+  const isRls = code === '42501' || /row-level security|permission denied/i.test(msg);
+  const isAuth = status === 401 || /invalid api key|jwt|no api key/i.test(msg);
+
+  const category = isTimeout
+    ? 'TIMEOUT'
+    : isNetwork
+      ? 'NETWORK_CORS_DNS_OR_PROJECT_PAUSED'
+      : isAuth
+        ? 'AUTH_INVALID_ANON_KEY'
+        : isRls
+          ? 'RLS_PERMISSION'
+          : (code === 'PGRST204' || code === '42703' || code === '42P01')
+            ? 'SCHEMA_OR_TABLE_MISMATCH'
+            : 'DATABASE_QUERY';
+
+  console.error(`[Supabase Diagnostic] ${context} failed:`, {
+    operation: context,
+    endpoint,
+    host: diag.host,
+    usingEnvUrl: diag.usingEnvUrl,
+    usingEnvKey: diag.usingEnvKey,
+    httpStatus: status,
+    category,
     code,
     message: msg,
     details,
-    hint,
-    raw: error
+    hint
   });
 
-  if (code === '42501' || /row-level security|permission denied/i.test(msg)) {
+  if (isTimeout) {
+    return new Error(`${fallbackMsg} (${msg})`);
+  }
+  if (isNetwork) {
+    return new Error(
+      `${fallbackMsg} (${msg}). Gagal terhubung ke ${diag.host} — pastikan project Supabase aktif (tidak paused), URL Vercel VITE_SUPABASE_URL benar, dan tidak diblokir jaringan/adblocker.`
+    );
+  }
+  if (isAuth) {
+    return new Error(`${fallbackMsg} Kunci publishable/anon Supabase tidak valid atau belum dikonfigurasi (VITE_SUPABASE_ANON_KEY).`);
+  }
+  if (isRls) {
     return new Error(`${fallbackMsg} Akses ditolak oleh RLS/Permission Supabase (${code || '42501'}). Jalankan SQL policy terbaru di Supabase SQL Editor.`);
   }
   if (code === '23503') {
@@ -80,8 +117,8 @@ function formatSupabaseError(context: string, error: any, fallbackMsg: string): 
   if (code === '23505') {
     return new Error(`${fallbackMsg} Terjadi duplikasi data (${details || msg}). Silakan coba lagi.`);
   }
-  if (code === 'PGRST204' || code === '42703') {
-    return new Error(`${fallbackMsg} Skema kolom database belum sinkron (${msg}).`);
+  if (code === 'PGRST204' || code === '42703' || code === '42P01') {
+    return new Error(`${fallbackMsg} Skema tabel/kolom database belum sinkron (${msg}).`);
   }
   if (msg) {
     return new Error(`${fallbackMsg} (${msg})`);
@@ -517,6 +554,8 @@ export const api = {
           console.warn('[Supabase Realtime] Status channel:', status, 'Detail:', err, '- Auto-sync fallback aktif.');
         } else if (status === 'TIMED_OUT') {
           console.warn('[Supabase Realtime] WebSocket timeout. Polling auto-sync siap menangani data.');
+        } else if (status === 'CLOSED') {
+          console.info('[Supabase Realtime] Channel ditutup atau menunggu reconnect.');
         }
       });
 
@@ -1746,23 +1785,10 @@ export const api = {
     const { data, error } = await query;
 
     if (error) {
-      console.error('[Supabase] getSessions error:', error);
-      throw formatSupabaseError('getSessions', error, 'Gagal memuat daftar sesi dari Supabase.');
+      throw formatSupabaseError('getSessions', error, 'Gagal memuat daftar sesi dari Supabase.', 'sessions');
     }
 
-    if (Array.isArray(data) && data.length > 0) {
-      return data;
-    }
-
-    // Only use DEFAULT_SESSIONS if DB sessions table is genuinely empty (unseeded)
-    if (!activeOnly) {
-      return DEFAULT_SESSIONS;
-    }
-    const { count } = await supabase.from('sessions').select('session_id', { count: 'exact', head: true });
-    if (typeof count === 'number' && count > 0) {
-      return [];
-    }
-    return DEFAULT_SESSIONS.filter(s => s.status === 'ACTIVE');
+    return Array.isArray(data) ? data : [];
   },
 
   async createSession(payload: {
@@ -1796,7 +1822,7 @@ export const api = {
       .single();
 
     if (error || !data) {
-      throw formatSupabaseError('createSession', error, 'Gagal menambahkan sesi baru ke Supabase.');
+      throw formatSupabaseError('createSession', error, 'Gagal menambahkan sesi baru ke Supabase.', 'sessions');
     }
 
     return data;
@@ -1838,7 +1864,7 @@ export const api = {
       .maybeSingle();
 
     if (error) {
-      throw formatSupabaseError('updateSession', error, 'Gagal memperbarui sesi.');
+      throw formatSupabaseError('updateSession', error, 'Gagal memperbarui sesi.', 'sessions');
     }
 
     if (data) {
@@ -1863,7 +1889,7 @@ export const api = {
       .single();
 
     if (upsertError || !upserted) {
-      throw formatSupabaseError('updateSession(upsert)', upsertError, 'Gagal memperbarui sesi.');
+      throw formatSupabaseError('updateSession(upsert)', upsertError, 'Gagal memperbarui sesi.', 'sessions');
     }
 
     return upserted;
@@ -1889,7 +1915,7 @@ export const api = {
       };
     }
 
-    throw formatSupabaseError('deleteSession', error, 'Gagal menghapus sesi.');
+    throw formatSupabaseError('deleteSession', error, 'Gagal menghapus sesi.', 'sessions');
   },
 
   async batchSetSessions(newSessions: Array<{ session_name: string; start_time: string; end_time: string; status?: SessionStatus }>): Promise<PlaySession[]> {
@@ -1903,7 +1929,7 @@ export const api = {
       .select('session_id');
 
     if (fetchErr) {
-      throw formatSupabaseError('batchSetSessions(fetch)', fetchErr, 'Gagal membaca konfigurasi sesi saat ini.');
+      throw formatSupabaseError('batchSetSessions(fetch)', fetchErr, 'Gagal membaca konfigurasi sesi saat ini.', 'sessions');
     }
 
     const oldIds = (existingRows || []).map((r: any) => r.session_id).filter(Boolean);
@@ -1918,7 +1944,7 @@ export const api = {
 
     const { data, error } = await supabase.from('sessions').insert(toInsert).select();
     if (error || !Array.isArray(data) || data.length === 0) {
-      throw formatSupabaseError('batchSetSessions(insert)', error, 'Gagal menyimpan konfigurasi sesi ke Supabase.');
+      throw formatSupabaseError('batchSetSessions(insert)', error, 'Gagal menyimpan konfigurasi sesi ke Supabase.', 'sessions');
     }
 
     // Clean up replaced old sessions
